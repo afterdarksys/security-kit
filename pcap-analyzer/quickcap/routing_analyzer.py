@@ -22,11 +22,17 @@ class RoutingAnalyzer:
     """Analyzes routing protocols and their updates."""
     
     def __init__(self):
-        self.ospf_packets = []
-        self.rip_packets = []
-        self.bgp_packets = []
-        self.eigrp_packets = []
-        self.routing_updates = []
+        self.ospf_packets = 0
+        self.rip_packets = 0
+        self.bgp_packets = 0
+        self.eigrp_packets = 0
+        self.update_counts = defaultdict(int)
+        self.samples = defaultdict(list)
+
+    def _record(self, update):
+        self.update_counts[update.protocol] += 1
+        if len(self.samples[update.protocol]) < 5:
+            self.samples[update.protocol].append(update)
         
     def analyze_packet(self, packet, timestamp=None):
         """Analyze a packet for routing protocol information."""
@@ -40,7 +46,7 @@ class RoutingAnalyzer:
         
         # OSPF - IP Protocol 89
         if proto == 89:
-            self.ospf_packets.append(packet)
+            self.ospf_packets += 1
             update = RoutingUpdate('OSPF', src_ip, dst_ip, timestamp)
             
             # Try to parse OSPF packet types
@@ -58,11 +64,11 @@ class RoutingAnalyzer:
                     }
                     update.details['type'] = type_names.get(ospf_type, f'Unknown ({ospf_type})')
                     
-            self.routing_updates.append(update)
+            self._record(update)
             
         # EIGRP - IP Protocol 88
         elif proto == 88:
-            self.eigrp_packets.append(packet)
+            self.eigrp_packets += 1
             update = RoutingUpdate('EIGRP', src_ip, dst_ip, timestamp)
             
             # Try to parse EIGRP opcode
@@ -81,13 +87,13 @@ class RoutingAnalyzer:
                     }
                     update.details['opcode'] = opcode_names.get(eigrp_opcode, f'Unknown ({eigrp_opcode})')
                     
-            self.routing_updates.append(update)
+            self._record(update)
             
         # RIP - UDP Port 520
         if packet.haslayer(UDP):
             udp = packet[UDP]
             if udp.sport == 520 or udp.dport == 520:
-                self.rip_packets.append(packet)
+                self.rip_packets += 1
                 update = RoutingUpdate('RIP', src_ip, dst_ip, timestamp)
                 
                 # Try to parse RIP version and command
@@ -101,13 +107,13 @@ class RoutingAnalyzer:
                         update.details['command'] = command_names.get(rip_command, f'Unknown ({rip_command})')
                         update.details['version'] = f'RIPv{rip_version}'
                         
-                self.routing_updates.append(update)
+                self._record(update)
                 
         # BGP - TCP Port 179
         if packet.haslayer(TCP):
             tcp = packet[TCP]
             if tcp.sport == 179 or tcp.dport == 179:
-                self.bgp_packets.append(packet)
+                self.bgp_packets += 1
                 
                 # Only process established connections with payload
                 if packet.haslayer(Raw) and len(packet[Raw].load) >= 19:
@@ -128,16 +134,16 @@ class RoutingAnalyzer:
                             }
                             update.details['type'] = type_names.get(bgp_type, f'Unknown ({bgp_type})')
                             
-                        self.routing_updates.append(update)
+                        self._record(update)
                         
     def get_summary(self):
         """Return routing protocol summary."""
         return {
-            'OSPF': len(self.ospf_packets),
-            'RIP': len(self.rip_packets),
-            'BGP': len(self.bgp_packets),
-            'EIGRP': len(self.eigrp_packets),
-            'Total Updates': len(self.routing_updates)
+            'OSPF': self.ospf_packets,
+            'RIP': self.rip_packets,
+            'BGP': self.bgp_packets,
+            'EIGRP': self.eigrp_packets,
+            'Total Updates': sum(self.update_counts.values())
         }
         
     def print_summary(self):
@@ -153,23 +159,19 @@ class RoutingAnalyzer:
             if count > 0:
                 print(f"  {proto:20s}: {count:6d} packets")
                 
-        if self.routing_updates:
+        if self.update_counts:
             print("\n" + "-"*60)
             print("ROUTING UPDATES:")
             print("-"*60)
             
-            # Group by protocol
-            by_protocol = defaultdict(list)
-            for update in self.routing_updates:
-                by_protocol[update.protocol].append(update)
-                
-            for protocol, updates in sorted(by_protocol.items()):
-                print(f"\n{protocol} Updates ({len(updates)} total):")
-                for update in updates[:5]:  # Show first 5 per protocol
+            for protocol, updates in sorted(self.samples.items()):
+                count = self.update_counts[protocol]
+                print(f"\n{protocol} Updates ({count} total):")
+                for update in updates:
                     details_str = ""
                     if update.details:
                         details_str = " - " + ", ".join(f"{k}: {v}" for k, v in update.details.items())
                     print(f"  {update.src_ip} -> {update.dst_ip}{details_str}")
                     
-                if len(updates) > 5:
-                    print(f"  ... and {len(updates) - 5} more")
+                if count > 5:
+                    print(f"  ... and {count - 5} more")

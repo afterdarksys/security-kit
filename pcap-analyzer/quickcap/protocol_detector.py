@@ -15,7 +15,7 @@ class ProtocolDetector:
         self.l7_protocols = Counter()
         self.port_services = Counter()
         
-    def analyze_packet(self, packet):
+    def analyze_packet(self, packet, timestamp=None):
         """Analyze a single packet for protocol information."""
         # Layer 2 - Data Link
         if packet.haslayer(Ether):
