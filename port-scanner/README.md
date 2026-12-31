@@ -11,6 +11,34 @@ Fast, multi-threaded network port scanner with banner grabbing capabilities.
 - Progress indicators
 - Configurable timeout and thread count
 
+## Offline IDS review
+
+```bash
+./port_scanner.py --pcap capture.pcap --json counts.json
+```
+
+This reads a classic PCAP 2.4 file locally without sending traffic. It supports
+Ethernet (including VLAN tags) and raw IP. Export PCAPNG as classic PCAP first.
+The report counts packets by exact TCP flag combination (including SYN, SYN-ACK,
+FIN, NULL and XMAS), UDP, ICMP, ICMPv6, ARP and other categories.
+IPv4 fragments are counted separately. IPv6 extension headers fall under IPv6 other.
+Records larger than 16 MiB are rejected.
+
+Compare counts against IDS events from the same capture window. A flag combination
+alone cannot identify intent, establish a completed handshake or confirm an IDS alert.
+
+## Single-host reachability
+
+```bash
+./port_scanner.py --ping 127.0.0.1 --timeout 2
+```
+
+Uses the macOS or Linux system ping command for one IPv4 echo request.
+The timeout covers the whole command and defaults to one second. Exit status 0
+means a reply, 1 means no reply before the deadline, and 2 indicates an error.
+A host may filter ICMP. Use `--dry-run` to preview or `--max-checks 0` to block it.
+Both new modes require a fresh output path when using `--json`.
+
 ## Usage
 
 Scan common ports (default):
@@ -79,6 +107,18 @@ PORT       STATE      SERVICE              BANNER
 - `-t, --threads`: Number of concurrent threads (default: 100)
 - `--timeout`: Connection timeout in seconds (default: 1.0)
 - `-v, --verbose`: Show closed ports
+- `--dry-run` previews the scope without DNS lookups, connections, or JSON output.
+- `--max-checks N` rejects the entire run before scanning if it exceeds N host and port pairs.
+
+## Preview the test scope
+
+```bash
+./port_scanner.py 192.0.2.0/29 -p 80,443 --dry-run --max-checks 12
+```
+
+Six hosts and two ports yield 12 checks. A limit of 11 would reject the run.
+Repeated ports count separately. Open ports can trigger additional banner connections,
+so the limit counts planned checks, not packets or total connections.
 
 ## Common Ports Scanned
 

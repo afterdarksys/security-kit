@@ -11,6 +11,9 @@ from datetime import datetime
 import sys
 import ipaddress
 import json
+import math
+import subprocess
+from capture_analysis import analyze
 from contextlib import contextmanager
 
 @contextmanager
@@ -183,6 +186,54 @@ def is_valid_cidr(target):
     except ValueError:
         return False
 
+def ping_once(target, timeout):
+    try:
+        result = subprocess.run(
+            ['ping', '-n', '-c', '1', target], timeout=timeout,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    no_reply = 2 if sys.platform == 'darwin' else 1
+    if result.returncode not in (0, no_reply):
+        raise OSError(result.stderr.strip() or 'ping failed')
+    return result.returncode == 0
+
+
+def run_mode(parser, args):
+    if args.ports is not None or args.common or args.verbose or args.threads is not None:
+        parser.error('Port scan options cannot be used with --pcap or --ping')
+    try:
+        if args.pcap is not None:
+            if args.target or args.dry_run or args.max_checks is not None or args.timeout is not None:
+                parser.error('--pcap accepts only an input file and optional --json output')
+            report = analyze(args.pcap)
+            print(f"Packets: {report['packets']}")
+            for category, count in report['categories'].items():
+                print(f"{category}: {count}")
+        else:
+            if not args.target:
+                parser.error('--ping requires one IPv4 address')
+            address = ipaddress.IPv4Address(args.target)
+            if address.is_multicast or address.is_unspecified or int(address) == 0xffffffff:
+                parser.error('Provide a single unicast IPv4 address')
+            if args.max_checks is not None and args.max_checks < 1:
+                parser.error('One ping exceeds the check limit')
+            if args.dry_run:
+                print(f"Planned ICMP echo requests: 1 to {address}")
+                return
+            reply = ping_once(str(address), args.timeout or 1.0)
+            report = {'target': str(address), 'echo_reply': reply}
+            print(f"{address}: " + ('Echo reply' if reply else 'No echo reply'))
+        if args.json:
+            with open(args.json, 'x') as output:
+                json.dump(report, output, indent=2)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    if args.ping and not report['echo_reply']:
+        sys.exit(1)
+
+
 def main():
     """Main entry point."""
     parser = argparse.ArgumentParser(
@@ -198,7 +249,7 @@ Examples:
     )
     
     parser.add_argument(
-        'target',
+        'target', nargs='?',
         help='Target IP address, hostname, or CIDR (e.g. 192.168.1.0/24)'
     )
     
@@ -216,14 +267,14 @@ Examples:
     parser.add_argument(
         '-t', '--threads',
         type=int,
-        default=100,
+
         help='Number of threads (default: 100)'
     )
     
     parser.add_argument(
         '--timeout',
         type=float,
-        default=1.0,
+
         help='Connection timeout in seconds (default: 1.0)'
     )
     
@@ -238,23 +289,67 @@ Examples:
         help='Save results to JSON file'
     )
     
+    parser.add_argument('--dry-run', action='store_true',
+                        help='Show planned host and port counts without network activity')
+    parser.add_argument('--max-checks', type=int,
+                        help='Reject the entire run if host × port checks exceed this limit')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--pcap', metavar='FILE', help='Count packet categories offline')
+    modes.add_argument('--ping', action='store_true', help='Send one system ping to one IPv4 address')
     args = parser.parse_args()
-    
-    targets = []
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        parser.error('Timeout must be positive and finite')
+    if args.pcap is not None or args.ping:
+        return run_mode(parser, args)
+    if not args.target:
+        parser.error('A target is required for scanning')
+    if args.threads is None:
+        args.threads = 100
+    if args.timeout is None:
+        args.timeout = 1.0
+
+    network = None
+    host_count = 1
     if is_valid_cidr(args.target):
-        try:
-            network = ipaddress.ip_network(args.target, strict=False)
-            # Skip network and broadcast addresses for /24 or smaller
-            if network.prefixlen < 32:
-                targets = [str(ip) for ip in network.hosts()]
-            else:
-                targets = [str(network.network_address)]
-            print(f"Expanded CIDR {args.target} to {len(targets)} hosts.")
-        except Exception as e:
-            print(f"Error parsing CIDR: {e}")
-            sys.exit(1)
+        network = ipaddress.ip_network(args.target, strict=False)
+        if network.version != 4:
+            parser.error('Only IPv4 targets are supported')
+        host_count = network.num_addresses
+        if network.prefixlen < 31:
+            host_count -= 2
+
+    if args.common or not args.ports:
+        ports = PortScanner.COMMON_PORTS
     else:
-        targets = [args.target]
+        try:
+            if '-' in args.ports:
+                start, end = map(int, args.ports.split('-'))
+                ports = range(start, end + 1)
+            else:
+                ports = [int(port) for port in args.ports.split(',')]
+        except ValueError:
+            parser.error('Expected a port, a range, or a comma-separated list')
+        if isinstance(ports, range):
+            if not 1 <= start <= end <= 65535:
+                parser.error('Expected an ascending range within 1-65535')
+        elif any(not 1 <= port <= 65535 for port in ports):
+            parser.error('Ports must be within 1-65535')
+
+    checks = host_count * len(ports)
+    if args.max_checks is not None and args.max_checks < 0:
+        parser.error('--max-checks must be nonnegative')
+    if args.dry_run:
+        print(f"Target: {args.target}, hosts: {host_count}, ports per host: {len(ports)}, "
+              f"planned checks: {checks} (excludes follow-up banner connections)")
+    if args.max_checks is not None and checks > args.max_checks:
+        parser.error(f'{checks} planned checks exceed --max-checks {args.max_checks}. No scan started.')
+    if args.dry_run:
+        return
+
+    targets = [args.target]
+    if network is not None:
+        targets = (str(ip) for ip in network.hosts())
+        print(f"Expanded CIDR {args.target} to {host_count} hosts.")
 
     all_results = []
 
@@ -263,35 +358,18 @@ Examples:
         scanner = PortScanner(target, timeout=args.timeout, threads=args.threads)
         
         try:
-            if args.common:
+            if args.common or not args.ports:
                 scanner.scan_common_ports(verbose=args.verbose)
-            elif args.ports:
-                # Parse port specification
-                if ',' in args.ports:
-                    # List of ports
-                    ports = [int(p) for p in args.ports.split(',')]
-                    for port in ports:
-                        result = scanner.scan_port(port)
-                        if result['state'] == 'open':
-                            scanner.open_ports.append(result)
-                            banner_info = f" - {result['banner']}" if result['banner'] else ""
-                            print(f"[+] Port {result['port']}/tcp open  {result['service']}{banner_info}")
-                elif '-' in args.ports:
-                    # Range of ports
-                    start, end = map(int, args.ports.split('-'))
-                    scanner.scan_range(start, end, verbose=args.verbose)
-                else:
-                    # Single port
-                    port = int(args.ports)
+            elif isinstance(ports, range):
+                scanner.scan_range(ports.start, ports.stop - 1, verbose=args.verbose)
+            else:
+                for port in ports:
                     result = scanner.scan_port(port)
                     if result['state'] == 'open':
                         scanner.open_ports.append(result)
                         banner_info = f" - {result['banner']}" if result['banner'] else ""
                         print(f"[+] Port {result['port']}/tcp open  {result['service']}{banner_info}")
-            else:
-                # Default: scan common ports
-                scanner.scan_common_ports(verbose=args.verbose)
-                
+
             scanner.print_summary()
             all_results.append(scanner.to_dict())
             
